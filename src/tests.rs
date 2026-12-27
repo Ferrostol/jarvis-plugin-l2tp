@@ -1,0 +1,215 @@
+//! Поддельные ipsec/xl2tpd/ip вместо настоящих демонов.
+use super::*;
+
+struct Station {
+    env: Env,
+    dir: PathBuf,
+}
+
+impl Drop for Station {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn exe(path: &Path, body: &str) {
+    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// up: вывод `ipsec up`; ppp: что «pppd» пишет в лог.
+fn station(name: &str, up: &str, ppp: &str) -> Station {
+    let dir = std::env::temp_dir().join(format!("l2tp-test-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    for d in ["bin", "data", "root/dev", "root/proc/self", "root/proc/net", "root/sys/class/net/ppp0"] {
+        fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    let t = dir.display().to_string();
+    fs::write(dir.join("root/dev/ppp"), "").unwrap();
+    fs::write(dir.join("root/proc/self/status"), "Uid:\t0\t0\t0\t0\n").unwrap();
+    // 192.168.1.0/24 на wlan0
+    fs::write(dir.join("root/proc/net/route"), "Iface Destination Gateway Flags RefCnt Use Metric Mask\nwlan0 0001A8C0 00000000 0001 0 0 0 00FFFFFF\n").unwrap();
+    let bin = dir.join("bin");
+    exe(&bin.join("ipsec"), &format!(r#"
+echo "ipsec $*" >> {t}/calls
+case "$1" in
+  start) touch {t}/ipsec.on; trap 'rm -f {t}/ipsec.on; echo ipsec-term >> {t}/calls; exit 0' TERM; while :; do sleep 0.02; done ;;
+  statusall) [ -f {t}/ipsec.on ] && echo yajarvis-l2tp ;;
+  up) echo "{up}" ;;
+  status) [ -f {t}/ipsec.on ] || exit 3; [ -f {t}/sa.down ] || echo "ESTABLISHED INSTALLED" ;;
+esac"#));
+    exe(&bin.join("xl2tpd"), &format!(r#"
+echo xl2tpd >> {t}/calls
+printf '%b' "{ppp}" > {t}/data/ppp.log
+trap 'echo xl2tpd-term >> {t}/calls; exit 0' TERM
+while :; do sleep 0.02; done"#));
+    exe(&bin.join("pppd"), "exit 0");
+    exe(&bin.join("ip"), &format!("echo \"ip $*\" >> {t}/calls"));
+    let env = Env {
+        path: format!("{t}/bin:/usr/bin:/bin"),
+        data: dir.join("data"),
+        root: dir.join("root"),
+        step: Duration::from_millis(60),
+    };
+    Station { env, dir }
+}
+
+const OK_UP: &str = "connection 'yajarvis-l2tp' established successfully";
+const OK_PPP: &str = "Using interface ppp0\\nlocal  IP address 10.8.0.2\\nremote IP address 10.8.0.1\\n";
+
+fn settings() -> BTreeMap<String, String> {
+    [("server", "203.0.113.10"), ("username", "user"), ("password", "s3cr\"et"), ("psk", "top-psk"), ("routes", "10.8.0.0/24\n10.20.0.5")]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+fn wait(vpn: &Vpn, what: impl Fn(&Phase) -> bool) -> Phase {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let p = vpn.phase();
+        if what(&p) {
+            return p;
+        }
+        assert!(Instant::now() < end, "застряли в {p:?}");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn calls(s: &Station) -> String {
+    fs::read_to_string(s.dir.join("calls")).unwrap_or_default()
+}
+
+#[test]
+fn connects_routes_and_cleans_up() {
+    let s = station("ok", OK_UP, OK_PPP);
+    let vpn = Vpn::new(s.env.clone(), settings());
+    assert_eq!(vpn.voice("подключи впн").unwrap(), "Подключаю VPN.");
+    let p = wait(&vpn, |p| matches!(p, Phase::Connected { .. }));
+    assert_eq!(p, Phase::Connected { iface: "ppp0".into(), ip: "10.8.0.2".into() });
+    let log = calls(&s);
+    assert!(log.contains("ip route add 10.8.0.0/24 dev ppp0"));
+    assert!(log.contains("ip route add 10.20.0.5/32 dev ppp0"));
+    assert!(log.find("ipsec up").unwrap() < log.find("xl2tpd").unwrap());
+    assert!(!log.contains("s3cr") && !log.contains("top-psk"));
+    let mode = fs::metadata(s.env.data.join("ppp.options")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    vpn.stop(Duration::from_secs(2));
+    assert_eq!(vpn.phase(), Phase::Off);
+    let log = calls(&s);
+    assert!(log.find("xl2tpd-term").unwrap() < log.find("ipsec-term").unwrap());
+    assert!(!s.env.data.join("ppp.options").exists() && !s.env.data.join("ipsec.secrets").exists());
+}
+
+#[test]
+fn cancel_during_connect_stops_daemons() {
+    let s = station("cancel", OK_UP, "");
+    let vpn = Vpn::new(s.env.clone(), settings());
+    vpn.connect();
+    let end = Instant::now() + Duration::from_secs(5);
+    while !calls(&s).contains("xl2tpd") {
+        assert!(Instant::now() < end);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(vpn.voice("отмени подключение впн").unwrap(), "Подключение VPN отменено.");
+    vpn.stop(Duration::from_secs(2));
+    assert_eq!(vpn.phase(), Phase::Off);
+    assert!(calls(&s).contains("ipsec-term") && !calls(&s).contains("route add"));
+}
+
+#[test]
+fn ipsec_failure_never_starts_l2tp() {
+    let s = station("psk", "received AUTHENTICATION_FAILED", OK_PPP);
+    let mut cfg = settings();
+    cfg.insert("autoconnect".into(), "true".into());
+    let vpn = Vpn::new(s.env.clone(), cfg);
+    let p = wait(&vpn, |p| matches!(p, Phase::Failed(_)));
+    assert!(p.text().contains("общий ключ"), "{p:?}");
+    assert!(!calls(&s).contains("xl2tpd"));
+}
+
+#[test]
+fn wrong_password_is_not_retried() {
+    let s = station("auth", OK_UP, "MS-CHAP authentication failed\\n");
+    let mut cfg = settings();
+    cfg.insert("autoconnect".into(), "true".into());
+    let vpn = Vpn::new(s.env.clone(), cfg);
+    let p = wait(&vpn, |p| matches!(p, Phase::Failed(_)));
+    assert!(p.text().contains("логин или пароль") && !p.text().contains("s3cr"));
+    thread::sleep(Duration::from_millis(600));
+    assert_eq!(calls(&s).matches("ipsec up").count(), 1);
+}
+
+#[test]
+fn lost_sa_tears_down_and_reconnects() {
+    let s = station("drop", OK_UP, OK_PPP);
+    let mut cfg = settings();
+    cfg.insert("autoconnect".into(), "true".into());
+    let vpn = Vpn::new(s.env.clone(), cfg);
+    wait(&vpn, |p| matches!(p, Phase::Connected { .. }));
+    fs::write(s.dir.join("sa.down"), "").unwrap();
+    wait(&vpn, |p| matches!(p, Phase::Retrying(_)));
+    assert!(calls(&s).contains("xl2tpd-term"));
+    fs::remove_file(s.dir.join("sa.down")).unwrap();
+    wait(&vpn, |p| matches!(p, Phase::Connected { .. }));
+    vpn.stop(Duration::from_secs(2));
+}
+
+#[test]
+fn preflight_and_route_safety() {
+    let s = station("safe", OK_UP, OK_PPP);
+    for (routes, expect) in [("192.168.1.0/24", "локальной сетью"), ("203.0.113.0/24", "адрес самого сервера"), ("0.0.0.0/0", "шире /8")] {
+        let mut cfg = settings();
+        cfg.insert("routes".into(), routes.into());
+        let vpn = Vpn::new(s.env.clone(), cfg);
+        vpn.connect();
+        let p = wait(&vpn, |p| matches!(p, Phase::Failed(_)));
+        assert!(p.text().contains(expect), "{routes}: {p:?}");
+    }
+    assert!(!calls(&s).contains("ipsec start"));
+    fs::remove_file(s.dir.join("root/dev/ppp")).unwrap();
+    assert!(diagnose(&s.env).contains("/dev/ppp"));
+}
+
+#[test]
+fn foreign_commands_pass_and_bad_input_is_rejected() {
+    let s = station("cmd", OK_UP, OK_PPP);
+    let vpn = Vpn::new(s.env.clone(), BTreeMap::new());
+    for text in ["включи свет", "подключи впн на телевизоре", "что такое впн"] {
+        assert_eq!(vpn.voice(text), None);
+    }
+    assert!(vpn.connect().contains("Укажите сервер"));
+    assert_eq!(vpn.disconnect(), "VPN уже отключён.");
+    for (key, value) in [("server", "a b"), ("password", "x\nplugin evil.so"), ("psk", ""), ("ike", "aes\n  leftupdown=/x")] {
+        let mut cfg = settings();
+        cfg.insert(key.into(), value.into());
+        assert!(Config::parse(&cfg).is_err(), "{key}");
+    }
+    assert_eq!(base64(b"top-psk"), "dG9wLXBzaw==");
+}
+
+#[test]
+fn saving_settings_applies_autoconnect_and_reconnects() {
+    let s = station("cfg", OK_UP, OK_PPP);
+    let vpn = Vpn::new(s.env.clone(), BTreeMap::new());
+    let mut cfg = settings();
+    cfg.insert("autoconnect".into(), "true".into());
+    vpn.configure(cfg.clone());
+    wait(&vpn, |p| matches!(p, Phase::Connected { .. }));
+    cfg.insert("routes".into(), "10.9.0.0/24".into());
+    vpn.configure(cfg);
+    wait(&vpn, |p| matches!(p, Phase::Connected { .. }));
+    assert!(calls(&s).contains("ip route add 10.9.0.0/24 dev ppp0"));
+    vpn.stop(Duration::from_secs(2));
+}
+
+#[test]
+fn diagnose_reads_kernel_config() {
+    let s = station("kconf", OK_UP, OK_PPP);
+    exe(&s.dir.join("bin/ip"), "exit 1");
+    exe(&s.dir.join("bin/zcat"), "cat \"$1\"");
+    assert!(diagnose(&s.env).contains("проверить не удалось"));
+    let config = "CONFIG_XFRM_USER=y\nCONFIG_INET_ESP=y\nCONFIG_INET_XFRM_MODE_TRANSPORT=y\n";
+    fs::write(s.dir.join("root/proc/config.gz"), config).unwrap();
+    assert!(diagnose(&s.env).contains("XFRM в ядре найден"));
+}

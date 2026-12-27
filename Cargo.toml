@@ -1,0 +1,17 @@
+[package]
+name = "plugin"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+jarvis-plugin-sdk = { git = "https://github.com/newfpv/YaJarvis", rev = "959714b9197883666dda356b9ff87492fabb8e3e", features = ["process"] }
+tokio = { version = "1", default-features = false, features = ["rt", "macros"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "unwind"
