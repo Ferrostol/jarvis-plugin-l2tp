@@ -1,4 +1,4 @@
-//! L2TP/IPsec поверх системных strongSwan, xl2tpd и pppd. Только `std`: тестируется без SDK.
+//! L2TP/IPsec поверх strongSwan, xl2tpd и pppd из пакета плагина. Только `std`: тестируется без SDK.
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const CONN: &str = "yajarvis-l2tp";
+const BUNDLED: [&str; 4] = ["charon", "swanctl", "xl2tpd", "pppd"];
 const DEFAULT_IKE: &str = "aes256-sha1-modp2048,aes128-sha1-modp2048,aes256-sha1-modp1024,aes128-sha1-modp1024,3des-sha1-modp1024!";
 const DEFAULT_ESP: &str = "aes256-sha1,aes128-sha1,3des-sha1!";
 const CANCELLED: &str = "отменено";
@@ -31,9 +32,15 @@ pub struct Env {
 }
 
 impl Env {
+    /// Программы лежат в папке плагина, рядом с `data`. `ip` и `zcat` берём у Станции.
     pub fn station(data: PathBuf) -> Env {
+        let plugin = data.parent().map(Path::to_path_buf).unwrap_or_default();
+        // Ядро ставит файлам из ZIP права 0644: делаем программы исполняемыми.
+        for name in BUNDLED {
+            let _ = fs::set_permissions(plugin.join(name), fs::Permissions::from_mode(0o700));
+        }
         Env {
-            path: "/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
+            path: format!("{}:/usr/sbin:/usr/bin:/sbin:/bin", plugin.display()),
             data,
             root: "/".into(),
             step: Duration::from_secs(1),
@@ -154,25 +161,34 @@ fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// Файлы для демонов. Всё с правами 0600.
-fn write_configs(env: &Env, cfg: &Config, ip: Ipv4Addr, etc: &str) -> std::io::Result<()> {
+/// Файлы для демонов. Всё с правами 0600. Пути `data/etc` и `data/run` зашиты и в сами программы.
+fn write_configs(env: &Env, cfg: &Config, ip: Ipv4Addr) -> std::io::Result<()> {
     let d = env.data.display();
+    for dir in ["etc", "etc/ppp", "run"] {
+        fs::create_dir_all(env.data.join(dir))?;
+        fs::set_permissions(env.data.join(dir), fs::Permissions::from_mode(0o700))?;
+    }
+    // После SIGKILL pid мог достаться другой программе, и charon отказался бы стартовать.
+    let _ = fs::remove_file(env.data.join("run/charon.pid"));
     let put = |name: &str, body: String| -> std::io::Result<()> {
         let path = env.data.join(name);
         let _ = fs::remove_file(&path);
         fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?.write_all(body.as_bytes())
     };
-    put("ipsec.conf", format!(
-        "config setup\n    uniqueids=no\n\nconn {CONN}\n    keyexchange=ikev1\n    authby=secret\n    type=transport\n    \
-         left=%defaultroute\n    leftprotoport=17/1701\n    right={ip}\n    rightid=%any\n    rightprotoport=17/1701\n    \
-         ike={}\n    esp={}\n    dpdaction=hold\n    dpddelay=30s\n    keyingtries=1\n    auto=route\n", cfg.ike, cfg.esp))?;
-    put("ipsec.secrets", format!("%any %any : PSK 0s{}\n", base64(cfg.psk.as_bytes())))?;
+    // swanctl всегда берёт только перечисленные наборы, «!» из ipsec.conf ему не нужен.
+    let (ike, esp) = (cfg.ike.trim_end_matches('!'), cfg.esp.trim_end_matches('!'));
+    put("swanctl.conf", format!(
+        "connections {{\n  {CONN} {{\n    version = 1\n    remote_addrs = {ip}\n    proposals = {ike}\n    \
+         unique = never\n    dpd_delay = 30s\n    keyingtries = 1\n    local {{\n      auth = psk\n    }}\n    \
+         remote {{\n      auth = psk\n    }}\n    children {{\n      l2tp {{\n        mode = transport\n        \
+         local_ts = dynamic[udp/1701]\n        remote_ts = dynamic[udp/1701]\n        esp_proposals = {esp}\n        \
+         start_action = trap\n        dpd_action = trap\n      }}\n    }}\n  }}\n}}\n\
+         secrets {{\n  ike-{CONN} {{\n    secret = 0s{}\n  }}\n}}\n", base64(cfg.psk.as_bytes())))?;
     put("strongswan.conf", format!(
-        "charon {{\n    load_modular = yes\n    plugins {{\n        include {etc}/strongswan.d/charon/*.conf\n        \
-         stroke {{\n            secrets_file = {d}/ipsec.secrets\n        }}\n    }}\n}}\n"))?;
+        "charon {{\n  install_routes = no\n  plugins {{\n    vici {{\n      socket = unix://{d}/run/charon.vici\n    }}\n  }}\n}}\n"))?;
     put("xl2tpd.conf", format!(
-        "[global]\naccess control = no\n\n[lac yajarvis]\nlns = {ip}\npppoptfile = {d}/ppp.options\n\
-         length bit = yes\nautodial = yes\nredial = no\n"))?;
+        "[global]\naccess control = no\nforce userspace = yes\n\n[lac yajarvis]\nlns = {ip}\n\
+         pppoptfile = {d}/ppp.options\nlength bit = yes\nautodial = yes\nredial = no\n"))?;
     put("ppp.options", format!(
         "ipcp-accept-local\nipcp-accept-remote\nrefuse-eap\nnoccp\nnoauth\nnodefaultroute\nnoproxyarp\n\
          mtu {0}\nmru {0}\nconnect-delay 5000\nlogfile {d}/ppp.log\nname {1}\npassword {2}\n",
@@ -327,7 +343,7 @@ struct Tunnel {
 struct Secrets(PathBuf);
 impl Drop for Secrets {
     fn drop(&mut self) {
-        for name in ["ipsec.secrets", "ppp.options"] {
+        for name in ["swanctl.conf", "ppp.options"] {
             let _ = fs::remove_file(self.0.join(name));
         }
     }
@@ -374,7 +390,7 @@ fn missing(env: &Env) -> Vec<String> {
     if after(&status, "Uid:") != Some("0") {
         bad.push("нет прав root".into());
     }
-    for p in ["ipsec", "xl2tpd", "pppd", "ip"] {
+    for p in BUNDLED.into_iter().chain(["ip"]) {
         if env.find(p).is_none() {
             bad.push(format!("нет программы {p}"));
         }
@@ -404,6 +420,14 @@ pub fn diagnose(env: &Env) -> String {
     }
 }
 
+/// Команда управления нашим charon.
+fn swanctl(job: &Job, args: &[&str], limit: Duration) -> Result<(bool, String), String> {
+    let uri = format!("unix://{}/run/charon.vici", job.env().data.display());
+    let mut all = args.to_vec();
+    all.extend(["--uri", &uri]);
+    run(job.env(), Some(job), "swanctl", &all, limit)
+}
+
 fn establish(job: &Job, cfg: &Config) -> Result<(Tunnel, String), String> {
     let env = job.env();
     let secs = |n: u32| env.step * n;
@@ -421,39 +445,35 @@ fn establish(job: &Job, cfg: &Config) -> Result<(Tunnel, String), String> {
     if let Some(r) = cfg.routes.iter().find(|r| local.iter().any(|l| l.overlaps(r))) {
         return Err(format!("Подсеть {} пересекается с локальной сетью Станции.", r.text()));
     }
-    // Чужой работающий strongSwan не трогаем.
-    if run(env, Some(job), "ipsec", &["status"], secs(3))?.0 {
-        return Err("На Станции уже запущен другой strongSwan. Остановите его.".into());
-    }
-    let etc = if env.find("ipsec").is_some_and(|p| p.starts_with("/opt")) { "/opt/etc" } else { "/etc" };
-    write_configs(env, cfg, ip, etc).map_err(|e| format!("Не удалось записать конфигурацию: {e}"))?;
+    write_configs(env, cfg, ip).map_err(|e| format!("Не удалось записать конфигурацию: {e}"))?;
     let _ = fs::remove_file(env.data.join("ppp.log"));
 
-    let conf = env.data.join("ipsec.conf");
+    let mut ipsec = Daemon::spawn(env, "charon", &[], "ipsec.log")?;
+    let conf = env.data.join("swanctl.conf");
     let conf = conf.to_str().ok_or("Недопустимый путь данных.")?;
-    let mut ipsec = Daemon::spawn(env, "ipsec", &["start", "--nofork", "--conf", conf], "ipsec.log")?;
     let mut ready = false;
     for _ in 0..10 {
         job.pause(secs(1))?;
         if !ipsec.running() {
             break;
         }
-        // Ждём и демон, и загруженное им соединение.
-        let (ok, text) = run(env, Some(job), "ipsec", &["statusall"], secs(3))?;
-        if ok && text.contains(CONN) {
-            ready = true;
+        if swanctl(job, &["--stats"], secs(3))?.0 {
+            ready = swanctl(job, &["--load-all", "--file", conf], secs(5))?.0;
             break;
         }
     }
     if !ready {
-        return Err("strongSwan не запустился или не загрузил соединение.".into());
+        return Err("strongSwan не запустился: смотрите ipsec.log.".into());
     }
     // L2TP запускаем только после IPsec: иначе логин ушёл бы открытым текстом.
-    let (_, up) = run(env, Some(job), "ipsec", &["up", CONN], secs(30))?;
-    if !up.contains("established successfully") {
-        return Err(if up.contains("NO_PROPOSAL_CHOSEN") {
+    let (ok, up) = swanctl(job, &["--initiate", "--child", "l2tp", "--timeout", "25"], secs(30))?;
+    if !ok || !up.contains("completed successfully") {
+        // Ответ swanctl сохраняем для разбора; секретов в нём нет.
+        let _ = fs::write(env.data.join("initiate.log"), &up);
+        let log = up + &fs::read_to_string(env.data.join("ipsec.log")).unwrap_or_default();
+        return Err(if log.contains("NO_PROPOSAL_CHOSEN") {
             "Сервер не принял наборы шифров IKE или ESP.".into()
-        } else if ["AUTHENTICATION_FAILED", "INVALID_HASH", "PAYLOAD_MALFORMED", "decryption failed"].iter().any(|m| up.contains(m)) {
+        } else if ["AUTHENTICATION_FAILED", "INVALID_HASH", "PAYLOAD_MALFORMED", "PAYLOAD-MALFORMED", "decryption failed", "could not decrypt"].iter().any(|m| log.contains(m)) {
             "IPsec: неверный общий ключ.".into()
         } else {
             "IPsec не установлен: проверьте адрес, общий ключ и UDP 500/4500.".into()
@@ -500,7 +520,7 @@ fn watch(job: &Job, tunnel: &mut Tunnel) -> Result<(), String> {
         if !env.sys("sys/class/net").join(&tunnel.iface).exists() {
             return Err("Интерфейс PPP пропал.".into());
         }
-        let (_, status) = run(env, Some(job), "ipsec", &["status", CONN], env.step * 3)?;
+        let (_, status) = swanctl(job, &["--list-sas"], env.step * 3)?;
         // Несколько проверок подряд: во время смены ключей SA может не быть мгновение.
         ipsec_misses = if ipsec_up(&status) { 0 } else { ipsec_misses + 1 };
         if ipsec_misses >= 3 {

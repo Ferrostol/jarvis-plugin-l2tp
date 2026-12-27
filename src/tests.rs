@@ -30,13 +30,15 @@ fn station(name: &str, up: &str, ppp: &str) -> Station {
     // 192.168.1.0/24 на wlan0
     fs::write(dir.join("root/proc/net/route"), "Iface Destination Gateway Flags RefCnt Use Metric Mask\nwlan0 0001A8C0 00000000 0001 0 0 0 00FFFFFF\n").unwrap();
     let bin = dir.join("bin");
-    exe(&bin.join("ipsec"), &format!(r#"
-echo "ipsec $*" >> {t}/calls
+    exe(&bin.join("charon"), &format!(r#"
+touch {t}/ipsec.on; echo charon >> {t}/calls
+trap 'rm -f {t}/ipsec.on; echo ipsec-term >> {t}/calls; exit 0' TERM; while :; do sleep 0.02; done"#));
+    exe(&bin.join("swanctl"), &format!(r#"
+echo "swanctl $1" >> {t}/calls
+[ -f {t}/ipsec.on ] || exit 1
 case "$1" in
-  start) touch {t}/ipsec.on; trap 'rm -f {t}/ipsec.on; echo ipsec-term >> {t}/calls; exit 0' TERM; while :; do sleep 0.02; done ;;
-  statusall) [ -f {t}/ipsec.on ] && echo yajarvis-l2tp ;;
-  up) echo "{up}" ;;
-  status) [ -f {t}/ipsec.on ] || exit 3; [ -f {t}/sa.down ] || echo "ESTABLISHED INSTALLED" ;;
+  --initiate) echo "{up}" ;;
+  --list-sas) [ -f {t}/sa.down ] || echo "ESTABLISHED INSTALLED" ;;
 esac"#));
     exe(&bin.join("xl2tpd"), &format!(r#"
 echo xl2tpd >> {t}/calls
@@ -54,7 +56,7 @@ while :; do sleep 0.02; done"#));
     Station { env, dir }
 }
 
-const OK_UP: &str = "connection 'yajarvis-l2tp' established successfully";
+const OK_UP: &str = "initiate completed successfully";
 const OK_PPP: &str = "Using interface ppp0\\nlocal  IP address 10.8.0.2\\nremote IP address 10.8.0.1\\n";
 
 fn settings() -> BTreeMap<String, String> {
@@ -90,7 +92,7 @@ fn connects_routes_and_cleans_up() {
     let log = calls(&s);
     assert!(log.contains("ip route add 10.8.0.0/24 dev ppp0"));
     assert!(log.contains("ip route add 10.20.0.5/32 dev ppp0"));
-    assert!(log.find("ipsec up").unwrap() < log.find("xl2tpd").unwrap());
+    assert!(log.find("swanctl --initiate").unwrap() < log.find("xl2tpd").unwrap());
     assert!(!log.contains("s3cr") && !log.contains("top-psk"));
     let mode = fs::metadata(s.env.data.join("ppp.options")).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o600);
@@ -98,7 +100,7 @@ fn connects_routes_and_cleans_up() {
     assert_eq!(vpn.phase(), Phase::Off);
     let log = calls(&s);
     assert!(log.find("xl2tpd-term").unwrap() < log.find("ipsec-term").unwrap());
-    assert!(!s.env.data.join("ppp.options").exists() && !s.env.data.join("ipsec.secrets").exists());
+    assert!(!s.env.data.join("ppp.options").exists() && !s.env.data.join("swanctl.conf").exists());
 }
 
 #[test]
@@ -137,7 +139,7 @@ fn wrong_password_is_not_retried() {
     let p = wait(&vpn, |p| matches!(p, Phase::Failed(_)));
     assert!(p.text().contains("логин или пароль") && !p.text().contains("s3cr"));
     thread::sleep(Duration::from_millis(600));
-    assert_eq!(calls(&s).matches("ipsec up").count(), 1);
+    assert_eq!(calls(&s).matches("swanctl --initiate").count(), 1);
 }
 
 #[test]
@@ -166,7 +168,7 @@ fn preflight_and_route_safety() {
         let p = wait(&vpn, |p| matches!(p, Phase::Failed(_)));
         assert!(p.text().contains(expect), "{routes}: {p:?}");
     }
-    assert!(!calls(&s).contains("ipsec start"));
+    assert!(!calls(&s).contains("charon"));
     fs::remove_file(s.dir.join("root/dev/ppp")).unwrap();
     assert!(diagnose(&s.env).contains("/dev/ppp"));
 }
