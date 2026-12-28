@@ -130,11 +130,20 @@ def main():
     time.sleep(1)
     status = vpn.connect()
     assert "получено: 0" in status and "отправлено пакетов: 0" not in status, status
+    assert "на интерфейсе: 0." in status, status
     print((PLUGIN / "data/sa.log").read_text())
     vpn.action("disconnect")
     time.sleep(3)
     sh(f"ip netns exec srv xl2tpd -c {WORK}/xl2tpd.conf -p {WORK}/xl2tpd.pid -C {WORK}/l2tp.ctl")
     time.sleep(1)
+
+    print("ответы приходят, но теряются на клиенте: ESP виден на интерфейсе")
+    sh("iptables -I INPUT -p udp --dport 1701 -j DROP")
+    status = vpn.connect()
+    sh("iptables -D INPUT -p udp --dport 1701 -j DROP")
+    assert "на интерфейсе: " in status and "на интерфейсе: 0." not in status, status
+    vpn.action("disconnect")
+    time.sleep(3)
 
     print("выключение плагина при живом туннеле")
     assert "VPN подключён" in vpn.connect()

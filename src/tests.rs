@@ -246,3 +246,26 @@ esac"#));
     assert!(p.text().contains("отправлено пакетов: 5, получено: 0"), "{p:?}");
     assert!(s.env.data.join("sa.log").exists());
 }
+
+#[test]
+fn counts_only_esp_from_server() {
+    let server = Ipv4Addr::new(203, 0, 113, 10);
+    let packet = |proto: u8, src: [u8; 4], port: u16, payload: &[u8]| {
+        let mut p = vec![0u8; 20];
+        p[0] = 0x45;
+        p[9] = proto;
+        p[12..16].copy_from_slice(&src);
+        p.extend(port.to_be_bytes());
+        p.extend([0; 6]);
+        p.extend(payload);
+        p
+    };
+    let ip = server.octets();
+    assert!(is_esp_from(&packet(17, ip, 4500, &[1, 2, 3, 4, 5]), server));
+    assert!(is_esp_from(&packet(50, ip, 0, &[1; 8]), server));
+    assert!(!is_esp_from(&packet(17, ip, 4500, &[0, 0, 0, 0, 9]), server), "IKE");
+    assert!(!is_esp_from(&packet(17, ip, 4500, &[0xff]), server), "keepalive");
+    assert!(!is_esp_from(&packet(17, ip, 500, &[1, 2, 3, 4]), server));
+    assert!(!is_esp_from(&packet(17, [1, 1, 1, 1], 4500, &[1, 2, 3, 4]), server));
+    assert!(!is_esp_from(&[0x45, 0], server) && !is_esp_from(&[], server));
+}

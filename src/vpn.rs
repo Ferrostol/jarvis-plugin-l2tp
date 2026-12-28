@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -19,6 +20,8 @@ const CANCELLED: &str = "отменено";
 
 unsafe extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
+    fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+    fn recv(fd: i32, buf: *mut u8, len: usize, flags: i32) -> isize;
 }
 const SIGTERM: i32 = 15;
 
@@ -447,7 +450,7 @@ fn establish(job: &Job, cfg: &Config) -> Result<(Tunnel, String), String> {
     }
     write_configs(env, cfg, ip).map_err(|e| format!("Не удалось записать конфигурацию: {e}"))?;
     // Отчёты прошлой попытки только путают.
-    for old in ["ppp.log", "xl2tpd.log", "initiate.log", "sa.log"] {
+    for old in ["ppp.log", "xl2tpd.log", "initiate.log"] {
         let _ = fs::remove_file(env.data.join(old));
     }
 
@@ -483,11 +486,15 @@ fn establish(job: &Job, cfg: &Config) -> Result<(Tunnel, String), String> {
         });
     }
 
+    let mut sniffer = Sniffer::open(ip);
     let path = |n: &str| env.data.join(n).to_string_lossy().into_owned();
     let (c, p, ctl) = (path("xl2tpd.conf"), path("xl2tpd.pid"), path("xl2tpd.control"));
     let mut l2tp = Daemon::spawn(env, "xl2tpd", &["-D", "-c", &c, "-p", &p, "-C", &ctl], "xl2tpd.log")?;
     for _ in 0..40 {
         job.pause(secs(1))?;
+        if let Some(s) = sniffer.as_mut() {
+            s.drain();
+        }
         let log = fs::read_to_string(env.data.join("ppp.log")).unwrap_or_default();
         if log.contains("authentication failed") {
             return Err("Сервер отклонил логин или пароль.".into());
@@ -519,7 +526,55 @@ fn establish(job: &Job, cfg: &Config) -> Result<(Tunnel, String), String> {
         (Some(out), Some(inn)) => format!(" Через IPsec отправлено пакетов: {out}, получено: {inn}."),
         _ => " IPsec SA к этому моменту пропала.".into(),
     };
-    Err(format!("L2TP/PPP не подключился.{counters}"))
+    let wire = sniffer.map_or(String::new(), |mut s| {
+        s.drain();
+        format!(" ESP-пакетов от сервера на интерфейсе: {}.", s.esp)
+    });
+    Err(format!("L2TP/PPP не подключился.{counters}{wire}"))
+}
+
+/// Это ESP от сервера? `packet` начинается с заголовка IPv4: ESP напрямую или внутри UDP 4500.
+fn is_esp_from(packet: &[u8], server: Ipv4Addr) -> bool {
+    let Some(head) = packet.first().map(|b| usize::from(b & 15) * 4) else { return false };
+    if packet[0] >> 4 != 4 || head < 20 || packet.len() < head || packet[12..16] != server.octets() {
+        return false;
+    }
+    match packet[9] {
+        50 => true,
+        // Четыре нулевых байта в начале означают IKE, один байт 0xFF — keepalive.
+        17 => packet[head..].get(..2) == Some(&4500u16.to_be_bytes()[..])
+            && packet.get(head + 8..head + 12).is_some_and(|spi| spi != [0; 4]),
+        _ => false,
+    }
+}
+
+/// Считает ESP от сервера до того, как ядро их расшифрует или отбросит. Нужен root.
+struct Sniffer {
+    socket: OwnedFd,
+    server: Ipv4Addr,
+    esp: u64,
+}
+
+impl Sniffer {
+    fn open(server: Ipv4Addr) -> Option<Sniffer> {
+        // AF_PACKET, SOCK_DGRAM | SOCK_CLOEXEC, ETH_P_IP.
+        // SAFETY: обычный системный вызов без указателей; дескриптор сразу получает владельца.
+        let fd = unsafe { socket(17, 2 | 0o2_000_000, i32::from(0x0800u16.to_be())) };
+        // SAFETY: fd только что создан и никому больше не принадлежит.
+        (fd >= 0).then(|| Sniffer { socket: unsafe { OwnedFd::from_raw_fd(fd) }, server, esp: 0 })
+    }
+    fn drain(&mut self) {
+        let mut buf = [0u8; 128];
+        // Не больше очереди за раз, чтобы поток чужого трафика не задержал отмену.
+        for _ in 0..4096 {
+            // SAFETY: буфер жив и его длина передана верно; MSG_DONTWAIT не блокирует.
+            let n = unsafe { recv(self.socket.as_raw_fd(), buf.as_mut_ptr(), buf.len(), 0x40) };
+            if n <= 0 {
+                break;
+            }
+            self.esp += u64::from(is_esp_from(&buf[..n as usize], self.server));
+        }
+    }
 }
 
 /// Число пакетов из строки `in …` или `out …` вывода `swanctl --list-sas`.

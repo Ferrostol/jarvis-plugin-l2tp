@@ -1,7 +1,7 @@
 {
   "id": "l2tp-ipsec",
   "name": "VPN L2TP/IPsec",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Туннель L2TP/IPsec (IKEv1, PSK) для выбранных подсетей. Нужны root и пакеты Entware: strongSwan, xl2tpd, ppp.",
   "author": "YaJarvis user",
   "kind": "rust",
