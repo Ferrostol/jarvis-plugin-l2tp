@@ -489,12 +489,16 @@ fn establish(job: &Job, cfg: &Config) -> Result<(Tunnel, String), String> {
         if log.contains("authentication failed") {
             return Err("Сервер отклонил логин или пароль.".into());
         }
-        if let (Some(iface), Some(local_ip)) = (after(&log, "Using interface "), after(&log, "local  IP address ")) {
+        if let (Some(iface), Some(local_ip), Some(peer_ip)) =
+            (after(&log, "Using interface "), after(&log, "local  IP address "), after(&log, "remote IP address "))
+        {
             if !iface.starts_with("ppp") || local_ip.parse::<Ipv4Addr>().is_err() {
                 break;
             }
             let (iface, local_ip) = (iface.to_string(), local_ip.to_string());
-            for r in &cfg.routes {
+            // Маршрут до адреса сервера внутри туннеля ядро уже добавило само.
+            let peer = Net::parse(peer_ip);
+            for r in cfg.routes.iter().filter(|r| Some(**r) != peer) {
                 if !run(env, Some(job), "ip", &["route", "add", &r.text(), "dev", &iface], secs(3))?.0 {
                     return Err(format!("Не удалось добавить маршрут {}.", r.text()));
                 }

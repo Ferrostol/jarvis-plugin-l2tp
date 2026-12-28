@@ -215,3 +215,17 @@ fn diagnose_reads_kernel_config() {
     fs::write(s.dir.join("root/proc/config.gz"), config).unwrap();
     assert!(diagnose(&s.env).contains("XFRM в ядре найден"));
 }
+
+#[test]
+fn peer_route_already_exists_and_is_not_added_twice() {
+    let s = station("peer", OK_UP, OK_PPP);
+    // Как настоящее ядро: маршрут до адреса на той стороне PPP уже есть.
+    exe(&s.dir.join("bin/ip"), &format!("echo \"ip $*\" >> {}/calls\ncase \"$*\" in *10.8.0.1/32*) exit 2 ;; esac", s.dir.display()));
+    let mut cfg = settings();
+    cfg.insert("routes".into(), "10.8.0.1\n10.20.0.0/24".into());
+    let vpn = Vpn::new(s.env.clone(), cfg);
+    vpn.connect();
+    wait(&vpn, |p| matches!(p, Phase::Connected { .. }));
+    assert!(!calls(&s).contains("10.8.0.1/32") && calls(&s).contains("route add 10.20.0.0/24"));
+    vpn.stop(Duration::from_secs(2));
+}

@@ -21,6 +21,7 @@ def server():
     sh("ip netns add srv")
     sh("ip link add veth0 type veth peer name veth1 netns srv")
     sh("ip addr add 10.55.0.2/24 dev veth0 && ip link set veth0 up")
+    sh("ip -n srv addr add 10.99.1.1/32 dev lo")  # подсеть «за сервером»
     sh("ip -n srv addr add 10.55.0.1/24 dev veth1 && ip -n srv link set veth1 up && ip -n srv link set lo up")
     pathlib.Path("/etc/ipsec.conf").write_text(
         "conn l2tp\n keyexchange=ikev1\n authby=secret\n type=transport\n left=10.55.0.1\n"
@@ -82,7 +83,7 @@ def ours():
 
 def main():
     server()
-    good = {"server": "10.55.0.1", "username": USER, "password": PASSWORD, "psk": PSK, "routes": "10.99.0.1"}
+    good = {"server": "10.55.0.1", "username": USER, "password": PASSWORD, "psk": PSK, "routes": "10.99.0.1\n10.99.1.0/24"}
     vpn = Plugin(good)
     check = vpn.action("check")
     print(check)
@@ -108,6 +109,8 @@ def main():
         status = vpn.connect()
         assert "VPN подключён: ppp" in status, status
         sh("ping -c 3 -W 3 10.99.0.1")
+        sh("ping -c 3 -W 3 10.99.1.1")
+        assert "dev ppp" in sh("ip route get 10.99.1.1")
         time.sleep(1)
         capture.terminate()
         capture.wait()
@@ -118,7 +121,7 @@ def main():
         vpn.action("disconnect")
         time.sleep(3)
         assert not ours(), ours()
-        assert "ppp" not in sh("ip -o link show") or "10.99.0.1" not in sh("ip route")
+        assert "10.99." not in sh("ip route"), sh("ip route")
         assert not (PLUGIN / "data/swanctl.conf").exists()
         assert not (PLUGIN / "data/ppp.options").exists()
 
