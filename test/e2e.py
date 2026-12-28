@@ -125,6 +125,17 @@ def main():
         assert not (PLUGIN / "data/swanctl.conf").exists()
         assert not (PLUGIN / "data/ppp.options").exists()
 
+    print("сервер L2TP молчит: плагин сообщает счётчики IPsec")
+    sh(f"kill $(cat {WORK}/xl2tpd.pid)")
+    time.sleep(1)
+    status = vpn.connect()
+    assert "получено: 0" in status and "отправлено пакетов: 0" not in status, status
+    print((PLUGIN / "data/sa.log").read_text())
+    vpn.action("disconnect")
+    time.sleep(3)
+    sh(f"ip netns exec srv xl2tpd -c {WORK}/xl2tpd.conf -p {WORK}/xl2tpd.pid -C {WORK}/l2tp.ctl")
+    time.sleep(1)
+
     print("выключение плагина при живом туннеле")
     assert "VPN подключён" in vpn.connect()
     vpn.p.stdin.write(struct.pack("<I", 21) + b'{"method":"shutdown"}')

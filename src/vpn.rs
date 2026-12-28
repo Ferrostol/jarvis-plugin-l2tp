@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 const CONN: &str = "yajarvis-l2tp";
 const BUNDLED: [&str; 4] = ["charon", "swanctl", "xl2tpd", "pppd"];
-const DEFAULT_IKE: &str = "aes256-sha1-modp2048,aes128-sha1-modp2048,aes256-sha1-modp1024,aes128-sha1-modp1024,3des-sha1-modp1024!";
-const DEFAULT_ESP: &str = "aes256-sha1,aes128-sha1,3des-sha1!";
+const DEFAULT_IKE: &str = "aes256-sha256-modp2048,aes128-sha256-modp2048,aes256-sha1-modp2048,aes128-sha1-modp2048,aes256-sha1-modp1024,aes128-sha1-modp1024,3des-sha1-modp1024!";
+const DEFAULT_ESP: &str = "aes256-sha256,aes128-sha256,aes256-sha1,aes128-sha1,3des-sha1!";
 const CANCELLED: &str = "отменено";
 
 unsafe extern "C" {
@@ -185,7 +185,7 @@ fn write_configs(env: &Env, cfg: &Config, ip: Ipv4Addr) -> std::io::Result<()> {
          start_action = trap\n        dpd_action = trap\n      }}\n    }}\n  }}\n}}\n\
          secrets {{\n  ike-{CONN} {{\n    secret = 0s{}\n  }}\n}}\n", base64(cfg.psk.as_bytes())))?;
     put("strongswan.conf", format!(
-        "charon {{\n  install_routes = no\n  plugins {{\n    vici {{\n      socket = unix://{d}/run/charon.vici\n    }}\n  }}\n}}\n"))?;
+        "charon {{\n  install_routes = no\n  filelog {{\n    stdout {{\n      default = 1\n      flush_line = yes\n    }}\n  }}\n  plugins {{\n    vici {{\n      socket = unix://{d}/run/charon.vici\n    }}\n  }}\n}}\n"))?;
     put("xl2tpd.conf", format!(
         "[global]\naccess control = no\nforce userspace = yes\n\n[lac yajarvis]\nlns = {ip}\n\
          pppoptfile = {d}/ppp.options\nlength bit = yes\nautodial = yes\nredial = no\n"))?;
@@ -446,7 +446,10 @@ fn establish(job: &Job, cfg: &Config) -> Result<(Tunnel, String), String> {
         return Err(format!("Подсеть {} пересекается с локальной сетью Станции.", r.text()));
     }
     write_configs(env, cfg, ip).map_err(|e| format!("Не удалось записать конфигурацию: {e}"))?;
-    let _ = fs::remove_file(env.data.join("ppp.log"));
+    // Отчёты прошлой попытки только путают.
+    for old in ["ppp.log", "xl2tpd.log", "initiate.log", "sa.log"] {
+        let _ = fs::remove_file(env.data.join(old));
+    }
 
     let mut ipsec = Daemon::spawn(env, "charon", &[], "ipsec.log")?;
     let conf = env.data.join("swanctl.conf");
@@ -509,7 +512,22 @@ fn establish(job: &Job, cfg: &Config) -> Result<(Tunnel, String), String> {
             break;
         }
     }
-    Err("L2TP/PPP не подключился: проверьте сервер L2TP и логи плагина.".into())
+    // Счётчики SA показывают, где теряются пакеты. Снимаем, пока туннель жив.
+    let sas = swanctl(job, &["--list-sas"], secs(3))?.1;
+    let _ = fs::write(env.data.join("sa.log"), &sas);
+    let counters = match (packets(&sas, "out"), packets(&sas, "in")) {
+        (Some(out), Some(inn)) => format!(" Через IPsec отправлено пакетов: {out}, получено: {inn}."),
+        _ => " IPsec SA к этому моменту пропала.".into(),
+    };
+    Err(format!("L2TP/PPP не подключился.{counters}"))
+}
+
+/// Число пакетов из строки `in …` или `out …` вывода `swanctl --list-sas`.
+fn packets(sas: &str, direction: &str) -> Option<u64> {
+    let line = sas.lines().map(str::trim_start).find(|l| l.split_whitespace().next() == Some(direction))?;
+    let words: Vec<&str> = line.split([' ', ',']).filter(|w| !w.is_empty()).collect();
+    let at = words.iter().position(|w| *w == "packets")?;
+    words.get(at.checked_sub(1)?)?.parse().ok()
 }
 
 /// Ждём обрыва. Ok никогда не возвращается.

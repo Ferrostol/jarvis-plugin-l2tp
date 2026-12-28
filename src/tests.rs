@@ -229,3 +229,20 @@ fn peer_route_already_exists_and_is_not_added_twice() {
     assert!(!calls(&s).contains("10.8.0.1/32") && calls(&s).contains("route add 10.20.0.0/24"));
     vpn.stop(Duration::from_secs(2));
 }
+
+#[test]
+fn silent_l2tp_reports_ipsec_counters() {
+    let s = station("counters", OK_UP, "");
+    let t = s.dir.display().to_string();
+    exe(&s.dir.join("bin/swanctl"), &format!(r#"
+[ -f {t}/ipsec.on ] || exit 1
+case "$1" in
+  --initiate) echo "initiate completed successfully" ;;
+  --list-sas) echo "  l2tp: #1, INSTALLED, TRANSPORT"; echo "    in  c1234567,      0 bytes,     0 packets"; echo "    out c7654321,    540 bytes,     5 packets,     2s ago" ;;
+esac"#));
+    let vpn = Vpn::new(s.env.clone(), settings());
+    vpn.connect();
+    let p = wait(&vpn, |p| matches!(p, Phase::Failed(_)));
+    assert!(p.text().contains("отправлено пакетов: 5, получено: 0"), "{p:?}");
+    assert!(s.env.data.join("sa.log").exists());
+}
