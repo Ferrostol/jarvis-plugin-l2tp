@@ -59,6 +59,9 @@ chmod -R a+rX "$OUT"
 for f in charon swanctl xl2tpd pppd; do
     if readelf -l "$OUT/$f" | grep -q INTERP; then echo "$f не статический" >&2; exit 1; fi
 done
+# strongSwan не стартует без файла настроек: даём пустой.
+: > /tmp/strongswan.conf
+export STRONGSWAN_CONF=/tmp/strongswan.conf
 "$OUT/pppd" --version
 "$OUT/swanctl" --version
 "$OUT/charon" --version
