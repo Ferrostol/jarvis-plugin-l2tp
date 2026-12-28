@@ -63,6 +63,7 @@ done
 : > /tmp/strongswan.conf
 export STRONGSWAN_CONF=/tmp/strongswan.conf
 "$OUT/pppd" --version
-"$OUT/swanctl" --version
+# --version у swanctl спрашивает демон, поэтому проверяем справку.
+"$OUT/swanctl" --help 2>&1 | grep -q strongSwan
 "$OUT/charon" --version
 ls -l "$OUT"
