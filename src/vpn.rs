@@ -60,39 +60,12 @@ impl Env {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Net {
-    pub addr: u32,
-    pub len: u8,
-}
-
-impl Net {
-    fn mask(len: u8) -> u32 {
-        if len == 0 { 0 } else { u32::MAX << (32 - len) }
-    }
-    pub fn parse(s: &str) -> Option<Net> {
-        let (ip, len) = s.split_once('/').unwrap_or((s, "32"));
-        let ip: Ipv4Addr = ip.parse().ok()?;
-        let len: u8 = len.parse().ok().filter(|l| *l <= 32)?;
-        Some(Net { addr: u32::from(ip) & Net::mask(len), len })
-    }
-    pub fn overlaps(&self, other: &Net) -> bool {
-        let m = Net::mask(self.len.min(other.len));
-        self.addr & m == other.addr & m
-    }
-    fn text(&self) -> String {
-        format!("{}/{}", Ipv4Addr::from(self.addr), self.len)
-    }
-}
-
 #[derive(Clone, PartialEq)]
 pub struct Config {
     server: String,
     user: String,
     password: String,
     psk: String,
-    routes: Vec<Net>,
-    full_tunnel: bool,
     pub autoconnect: bool,
     software_crypto: bool,
     mtu: u16,
@@ -114,26 +87,6 @@ impl Config {
                 return Err(format!("Проверьте {name}: пусто, слишком длинно или есть перевод строки."));
             }
         }
-        let full_tunnel = get("full_tunnel") == "true";
-        let mut routes = Vec::new();
-        // При полном туннеле список подсетей не используется.
-        let listed = if full_tunnel { "" } else { get("routes") };
-        for item in listed.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|p| !p.is_empty()) {
-            let net = Net::parse(item).ok_or_else(|| format!("Неверная подсеть: {}", item.chars().take(40).collect::<String>()))?;
-            if net.len < 8 {
-                return Err("Подсети шире /8 не принимаются: для этого включите «Весь трафик через VPN».".into());
-            }
-            if !routes.contains(&net) {
-                routes.push(net);
-            }
-        }
-        if full_tunnel {
-            // Две половины вместо маршрута по умолчанию: прежний остаётся на месте, LAN точнее их.
-            routes = vec![Net { addr: 0, len: 1 }, Net { addr: 1 << 31, len: 1 }];
-        }
-        if routes.is_empty() || routes.len() > 64 {
-            return Err("Укажите от 1 до 64 подсетей через VPN.".into());
-        }
         let proposal = |key: &str, default: &str| -> Result<String, String> {
             let v = get(key).trim();
             let v = if v.is_empty() { default } else { v };
@@ -148,8 +101,6 @@ impl Config {
             user: get("username").into(),
             password: get("password").into(),
             psk: get("psk").into(),
-            routes,
-            full_tunnel,
             autoconnect: get("autoconnect") == "true",
             software_crypto: get("software_crypto") == "true",
             mtu: get("mtu").parse::<f64>().map_or(1280, |v| v.clamp(576.0, 1400.0) as u16),
@@ -369,6 +320,9 @@ impl Drop for Undo {
     }
 }
 
+/// Две половины вместо маршрута по умолчанию: прежний остаётся на месте, LAN точнее их.
+const ROUTES: [&str; 2] = ["0.0.0.0/1", "128.0.0.0/1"];
+
 /// Приоритет нашего правила: раньше правил netd (от 10000).
 const RULE: [&str; 6] = ["from", "all", "lookup", "main", "pref", "9000"];
 
@@ -379,7 +333,7 @@ fn word<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     words.next()
 }
 
-/// Прямой путь к серверу: при полном туннеле IPsec не должен уходить в сам туннель.
+/// Прямой путь к серверу: IPsec не должен уходить в сам туннель.
 fn keep_server_direct(job: &Job, server: Ipv4Addr, undo: &mut Undo) -> Result<(), String> {
     let env = job.env();
     let limit = env.step * 3;
@@ -435,21 +389,6 @@ impl Drop for Secrets {
             let _ = fs::remove_file(self.0.join(name));
         }
     }
-}
-
-/// Подсети, доступные напрямую (LAN), из /proc/net/route.
-fn local_nets(env: &Env) -> Vec<Net> {
-    let table = fs::read_to_string(env.sys("proc/net/route")).unwrap_or_default();
-    table
-        .lines()
-        .skip(1)
-        .filter_map(|line| {
-            let f: Vec<&str> = line.split_whitespace().collect();
-            let hex = |i: usize| u32::from_str_radix(f.get(i)?, 16).ok().map(u32::swap_bytes);
-            let (iface, dest, gw, mask) = (f.first()?, hex(1)?, hex(2)?, hex(7)?);
-            (gw == 0 && mask != 0 && !iface.starts_with("ppp")).then(|| Net { addr: dest, len: mask.count_ones() as u8 })
-        })
-        .collect()
 }
 
 fn resolve(server: &str) -> Result<Ipv4Addr, String> {
@@ -557,14 +496,6 @@ fn establish(job: &Job, cfg: &Config) -> Result<(Tunnel, String), String> {
     }
     let ip = resolve(&cfg.server)?;
     job.alive()?;
-    let server = Net { addr: ip.into(), len: 32 };
-    if !cfg.full_tunnel && cfg.routes.iter().any(|r| r.overlaps(&server)) {
-        return Err("Подсети через VPN не должны включать адрес самого сервера.".into());
-    }
-    let local = local_nets(env);
-    if let Some(r) = cfg.routes.iter().find(|r| !cfg.full_tunnel && local.iter().any(|l| l.overlaps(r))) {
-        return Err(format!("Подсеть {} пересекается с локальной сетью Станции.", r.text()));
-    }
     // До запуска charon: пока нет наших SA, драйверы никем из VPN не заняты.
     if cfg.software_crypto {
         unbind_aml(env)?;
@@ -621,27 +552,22 @@ fn establish(job: &Job, cfg: &Config) -> Result<(Tunnel, String), String> {
         if log.contains("authentication failed") {
             return Err("Сервер отклонил логин или пароль.".into());
         }
-        if let (Some(iface), Some(local_ip), Some(peer_ip)) =
+        if let (Some(iface), Some(local_ip), Some(_)) =
             (after(&log, "Using interface "), after(&log, "local  IP address "), after(&log, "remote IP address "))
         {
             if !iface.starts_with("ppp") || local_ip.parse::<Ipv4Addr>().is_err() {
                 break;
             }
             let (iface, local_ip) = (iface.to_string(), local_ip.to_string());
-            // Маршрут до адреса сервера внутри туннеля ядро уже добавило само.
-            let peer = Net::parse(peer_ip);
             let mut routing = Undo { env: env.clone(), commands: Vec::new() };
-            if cfg.full_tunnel {
-                keep_server_direct(job, ip, &mut routing)?;
-            }
-            for r in cfg.routes.iter().filter(|r| Some(**r) != peer) {
-                if !run(env, Some(job), "ip", &["route", "add", &r.text(), "dev", &iface], secs(3))?.0 {
-                    return Err(format!("Не удалось добавить маршрут {}.", r.text()));
+            keep_server_direct(job, ip, &mut routing)?;
+            for r in ROUTES {
+                if !run(env, Some(job), "ip", &["route", "add", r, "dev", &iface], secs(3))?.0 {
+                    return Err(format!("Не удалось добавить маршрут {r}."));
                 }
             }
-            // Адрес для проверки: внешний при полном туннеле, иначе первая подсеть.
-            let probe = if cfg.full_tunnel { Ipv4Addr::new(1, 1, 1, 1) } else { Ipv4Addr::from(cfg.routes[0].addr) };
-            ensure_used(job, &probe.to_string(), &iface, &mut routing)?;
+            // Внешний адрес: по нему видно, идёт ли трафик в туннель.
+            ensure_used(job, "1.1.1.1", &iface, &mut routing)?;
             return Ok((Tunnel { l2tp, ipsec, iface, _routing: routing }, local_ip));
         }
         if !l2tp.running() {

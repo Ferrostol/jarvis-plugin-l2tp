@@ -46,7 +46,7 @@ printf '%b' "{ppp}" > {t}/data/ppp.log
 trap 'echo xl2tpd-term >> {t}/calls; exit 0' TERM
 while :; do sleep 0.02; done"#));
     exe(&bin.join("pppd"), "exit 0");
-    exe(&bin.join("ip"), &format!("echo \"ip $*\" >> {t}/calls"));
+    exe(&bin.join("ip"), &format!("echo \"ip $*\" >> {t}/calls\n[ \"$*\" = \"route get 203.0.113.10\" ] && echo \"203.0.113.10 via 192.168.1.1 dev wlan0\"\nexit 0"));
     let env = Env {
         path: format!("{t}/bin:/usr/bin:/bin"),
         data: dir.join("data"),
@@ -60,7 +60,7 @@ const OK_UP: &str = "initiate completed successfully";
 const OK_PPP: &str = "Using interface ppp0\\nlocal  IP address 10.8.0.2\\nremote IP address 10.8.0.1\\n";
 
 fn settings() -> BTreeMap<String, String> {
-    [("server", "203.0.113.10"), ("username", "user"), ("password", "s3cr\"et"), ("psk", "top-psk"), ("routes", "10.8.0.0/24\n10.20.0.5")]
+    [("server", "203.0.113.10"), ("username", "user"), ("password", "s3cr\"et"), ("psk", "top-psk")]
         .iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect()
@@ -90,8 +90,8 @@ fn connects_routes_and_cleans_up() {
     let p = wait(&vpn, |p| matches!(p, Phase::Connected { .. }));
     assert_eq!(p, Phase::Connected { iface: "ppp0".into(), ip: "10.8.0.2".into() });
     let log = calls(&s);
-    assert!(log.contains("ip route add 10.8.0.0/24 dev ppp0"));
-    assert!(log.contains("ip route add 10.20.0.5/32 dev ppp0"));
+    assert!(log.contains("ip route add 0.0.0.0/1 dev ppp0"));
+    assert!(log.contains("ip route add 128.0.0.0/1 dev ppp0"));
     assert!(log.find("swanctl --initiate").unwrap() < log.find("xl2tpd").unwrap());
     assert!(!log.contains("s3cr") && !log.contains("top-psk"));
     let mode = fs::metadata(s.env.data.join("ppp.options")).unwrap().permissions().mode();
@@ -158,19 +158,14 @@ fn lost_sa_tears_down_and_reconnects() {
 }
 
 #[test]
-fn preflight_and_route_safety() {
+fn preflight_stops_before_daemons() {
     let s = station("safe", OK_UP, OK_PPP);
-    for (routes, expect) in [("192.168.1.0/24", "локальной сетью"), ("203.0.113.0/24", "адрес самого сервера"), ("0.0.0.0/0", "шире /8")] {
-        let mut cfg = settings();
-        cfg.insert("routes".into(), routes.into());
-        let vpn = Vpn::new(s.env.clone(), cfg);
-        vpn.connect();
-        let p = wait(&vpn, |p| matches!(p, Phase::Failed(_)));
-        assert!(p.text().contains(expect), "{routes}: {p:?}");
-    }
-    assert!(!calls(&s).contains("charon"));
     fs::remove_file(s.dir.join("root/dev/ppp")).unwrap();
     assert!(diagnose(&s.env).contains("/dev/ppp"));
+    let vpn = Vpn::new(s.env.clone(), settings());
+    vpn.connect();
+    wait(&vpn, |p| matches!(p, Phase::Failed(_)));
+    assert!(!calls(&s).contains("charon"));
 }
 
 #[test]
@@ -198,10 +193,10 @@ fn saving_settings_applies_autoconnect_and_reconnects() {
     cfg.insert("autoconnect".into(), "true".into());
     vpn.configure(cfg.clone());
     wait(&vpn, |p| matches!(p, Phase::Connected { .. }));
-    cfg.insert("routes".into(), "10.9.0.0/24".into());
+    cfg.insert("mtu".into(), "1200".into());
     vpn.configure(cfg);
     wait(&vpn, |p| matches!(p, Phase::Connected { .. }));
-    assert!(calls(&s).contains("ip route add 10.9.0.0/24 dev ppp0"));
+    assert!(calls(&s).matches("ip route add 0.0.0.0/1 dev ppp0").count() == 2);
     vpn.stop(Duration::from_secs(2));
 }
 
@@ -214,20 +209,6 @@ fn diagnose_reads_kernel_config() {
     let config = "CONFIG_XFRM_USER=y\nCONFIG_INET_ESP=y\nCONFIG_INET_XFRM_MODE_TRANSPORT=y\n";
     fs::write(s.dir.join("root/proc/config.gz"), config).unwrap();
     assert!(diagnose(&s.env).contains("XFRM в ядре найден"));
-}
-
-#[test]
-fn peer_route_already_exists_and_is_not_added_twice() {
-    let s = station("peer", OK_UP, OK_PPP);
-    // Как настоящее ядро: маршрут до адреса на той стороне PPP уже есть.
-    exe(&s.dir.join("bin/ip"), &format!("echo \"ip $*\" >> {}/calls\ncase \"$*\" in *10.8.0.1/32*) exit 2 ;; esac", s.dir.display()));
-    let mut cfg = settings();
-    cfg.insert("routes".into(), "10.8.0.1\n10.20.0.0/24".into());
-    let vpn = Vpn::new(s.env.clone(), cfg);
-    vpn.connect();
-    wait(&vpn, |p| matches!(p, Phase::Connected { .. }));
-    assert!(!calls(&s).contains("10.8.0.1/32") && calls(&s).contains("route add 10.20.0.0/24"));
-    vpn.stop(Duration::from_secs(2));
 }
 
 #[test]
@@ -294,7 +275,7 @@ fn software_crypto_unbinds_aml_drivers_only_when_enabled() {
 }
 
 #[test]
-fn full_tunnel_keeps_server_direct_and_cleans_up() {
+fn all_traffic_goes_through_vpn_and_server_stays_direct() {
     let s = station("full", OK_UP, OK_PPP);
     let dir = s.dir.display().to_string();
     // Система с правилами: пока нет нашего правила, внешний адрес идёт мимо main.
@@ -305,10 +286,7 @@ case "$*" in
   "rule add"*) touch {dir}/rule ;;
   "rule del"*) rm -f {dir}/rule ;;
 esac"#));
-    let mut cfg = settings();
-    cfg.insert("full_tunnel".into(), "true".into());
-    cfg.insert("routes".into(), "".into());
-    let vpn = Vpn::new(s.env.clone(), cfg);
+    let vpn = Vpn::new(s.env.clone(), settings());
     vpn.connect();
     wait(&vpn, |p| matches!(p, Phase::Connected { .. }));
     let log = calls(&s);

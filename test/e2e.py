@@ -83,7 +83,7 @@ def ours():
 
 def main():
     server()
-    good = {"server": "10.55.0.1", "username": USER, "password": PASSWORD, "psk": PSK, "routes": "10.99.0.1\n10.99.1.0/24"}
+    good = {"server": "10.55.0.1", "username": USER, "password": PASSWORD, "psk": PSK}
     vpn = Plugin(good)
     check = vpn.action("check")
     print(check)
@@ -145,12 +145,12 @@ def main():
     vpn.action("disconnect")
     time.sleep(3)
 
-    print("весь трафик через VPN, правила системы обходят main")
+    print("правила системы обходят main")
     sh("ip -n srv addr add 1.1.1.1/32 dev lo")
     sh("ip route add default via 10.55.0.1 dev veth0 table 100")
     sh("ip rule add pref 10000 to 1.1.1.1 lookup 100")
     before = sh("ip route"), sh("ip rule")
-    vpn.call("configure", {**good, "full_tunnel": "true", "routes": ""})
+    vpn.call("configure", good)
     status = vpn.connect()
     routes, rules = sh("ip route"), sh("ip rule")
     probe = sh("ip route get 1.1.1.1", check=False)
