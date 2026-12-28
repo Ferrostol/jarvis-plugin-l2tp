@@ -1,7 +1,7 @@
 {
   "id": "l2tp-ipsec",
   "name": "VPN L2TP/IPsec",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Туннель L2TP/IPsec (IKEv1, PSK) для выбранных подсетей. Нужны root и пакеты Entware: strongSwan, xl2tpd, ppp.",
   "author": "YaJarvis user",
   "kind": "rust",
@@ -20,6 +20,8 @@
     { "key": "routes", "label": "Подсети через VPN", "type": "textarea", "required": true,
       "hint": "По одной на строку, например 10.8.0.0/24 или 203.0.113.5. Остальной трафик идёт напрямую." },
     { "key": "autoconnect", "label": "Подключаться при запуске и после обрыва", "type": "bool", "default": false },
+    { "key": "software_crypto", "label": "Обход аппаратного шифрования (Мини 1)", "type": "bool", "default": false,
+      "hint": "Отключает драйверы AES и SHA Amlogic до перезагрузки колонки. Нужно, если IPsec подключается, а ответов нет. Есть риск зависания." },
     { "key": "mtu", "label": "MTU", "type": "number", "default": 1280, "section": "Дополнительно" },
     { "key": "ike", "label": "IKE (фаза 1)", "type": "text", "section": "Дополнительно",
       "default": "aes256-sha256-modp2048,aes128-sha256-modp2048,aes256-sha1-modp2048,aes128-sha1-modp2048,aes256-sha1-modp1024,aes128-sha1-modp1024,3des-sha1-modp1024!" },

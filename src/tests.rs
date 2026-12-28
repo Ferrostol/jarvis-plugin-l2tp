@@ -269,3 +269,26 @@ fn counts_only_esp_from_server() {
     assert!(!is_esp_from(&packet(17, [1, 1, 1, 1], 4500, &[1, 2, 3, 4]), server));
     assert!(!is_esp_from(&[0x45, 0], server) && !is_esp_from(&[], server));
 }
+
+#[test]
+fn software_crypto_unbinds_aml_drivers_only_when_enabled() {
+    let s = station("aml", OK_UP, OK_PPP);
+    let drivers = s.dir.join("root/sys/bus/platform/drivers");
+    for (driver, device) in [("aml_sha_dma", "x.aml_dma:aml_sha"), ("aml_aes_dma", "x.aml_dma:aml_aes")] {
+        fs::create_dir_all(drivers.join(driver)).unwrap();
+        fs::write(drivers.join(driver).join("unbind"), "").unwrap();
+        std::os::unix::fs::symlink("/nonexistent", drivers.join(driver).join(device)).unwrap();
+    }
+    let unbound = || fs::read_to_string(drivers.join("aml_aes_dma/unbind")).unwrap();
+    assert!(diagnose(&s.env).contains("Amlogic"));
+    for enabled in ["false", "true"] {
+        let mut cfg = settings();
+        cfg.insert("software_crypto".into(), enabled.into());
+        let vpn = Vpn::new(s.env.clone(), cfg);
+        vpn.connect();
+        wait(&vpn, |p| matches!(p, Phase::Connected { .. }));
+        assert_eq!(unbound(), if enabled == "true" { "x.aml_dma:aml_aes" } else { "" });
+        vpn.stop(Duration::from_secs(2));
+    }
+    assert_eq!(fs::read_to_string(drivers.join("aml_sha_dma/unbind")).unwrap(), "x.aml_dma:aml_sha");
+}

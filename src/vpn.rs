@@ -93,6 +93,7 @@ pub struct Config {
     psk: String,
     routes: Vec<Net>,
     pub autoconnect: bool,
+    software_crypto: bool,
     mtu: u16,
     ike: String,
     esp: String,
@@ -141,6 +142,7 @@ impl Config {
             psk: get("psk").into(),
             routes,
             autoconnect: get("autoconnect") == "true",
+            software_crypto: get("software_crypto") == "true",
             mtu: get("mtu").parse::<f64>().map_or(1280, |v| v.clamp(576.0, 1400.0) as u16),
             ike: proposal("ike", DEFAULT_IKE)?,
             esp: proposal("esp", DEFAULT_ESP)?,
@@ -404,6 +406,33 @@ fn missing(env: &Env) -> Vec<String> {
     bad
 }
 
+/// Аппаратное шифрование Amlogic: на Мини 1 (ядро 4.9) оно портит ESP.
+const AML_DRIVERS: [&str; 2] = ["aml_sha_dma", "aml_aes_dma"];
+
+/// Устройства, привязанные к этим драйверам: (каталог драйвера, имя устройства).
+fn aml_bound(env: &Env) -> Vec<(PathBuf, String)> {
+    let mut bound = Vec::new();
+    for driver in AML_DRIVERS {
+        let dir = env.sys("sys/bus/platform/drivers").join(driver);
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name != "module" && entry.file_type().is_ok_and(|t| t.is_symlink()) {
+                bound.push((dir.clone(), name));
+            }
+        }
+    }
+    bound
+}
+
+/// Отвязывает драйверы до перезагрузки: ядро переходит на программное шифрование.
+fn unbind_aml(env: &Env) -> Result<(), String> {
+    for (dir, device) in aml_bound(env) {
+        eprintln!("l2tp: отвязываю {device} до перезагрузки");
+        fs::write(dir.join("unbind"), &device).map_err(|e| format!("Не удалось отключить аппаратное шифрование: {e}"))?;
+    }
+    Ok(())
+}
+
 pub fn diagnose(env: &Env) -> String {
     let bad = missing(env);
     let config = env.sys("proc/config.gz");
@@ -416,10 +445,15 @@ pub fn diagnose(env: &Env) -> String {
         || env.sys("proc/net/xfrm_stat").exists()
         || run(env, None, "ip", &["xfrm", "state"], Duration::from_secs(3)).is_ok_and(|r| r.0);
     let xfrm = if xfrm { "XFRM в ядре найден." } else { "XFRM проверить не удалось: IPsec может не заработать." };
-    if bad.is_empty() {
-        format!("Программы, root и /dev/ppp на месте. {xfrm}")
+    let crypto = if aml_bound(env).is_empty() {
+        ""
     } else {
-        format!("Не готово: {}. {xfrm}", bad.join(", "))
+        " Активно аппаратное шифрование Amlogic: если VPN не получает ответов, включите его обход в настройках."
+    };
+    if bad.is_empty() {
+        format!("Программы, root и /dev/ppp на месте. {xfrm}{crypto}")
+    } else {
+        format!("Не готово: {}. {xfrm}{crypto}", bad.join(", "))
     }
 }
 
@@ -447,6 +481,11 @@ fn establish(job: &Job, cfg: &Config) -> Result<(Tunnel, String), String> {
     let local = local_nets(env);
     if let Some(r) = cfg.routes.iter().find(|r| local.iter().any(|l| l.overlaps(r))) {
         return Err(format!("Подсеть {} пересекается с локальной сетью Станции.", r.text()));
+    }
+    // До запуска charon: пока нет наших SA, драйверы никем из VPN не заняты.
+    if cfg.software_crypto {
+        unbind_aml(env)?;
+        job.pause(secs(1))?;
     }
     write_configs(env, cfg, ip).map_err(|e| format!("Не удалось записать конфигурацию: {e}"))?;
     // Отчёты прошлой попытки только путают.
@@ -530,7 +569,12 @@ fn establish(job: &Job, cfg: &Config) -> Result<(Tunnel, String), String> {
         s.drain();
         format!(" ESP-пакетов от сервера на интерфейсе: {}.", s.esp)
     });
-    Err(format!("L2TP/PPP не подключился.{counters}{wire}"))
+    let hint = if packets(&sas, "in") == Some(0) && !aml_bound(env).is_empty() && !cfg.software_crypto {
+        " Включите обход аппаратного шифрования в настройках."
+    } else {
+        ""
+    };
+    Err(format!("L2TP/PPP не подключился.{counters}{wire}{hint}"))
 }
 
 /// Это ESP от сервера? `packet` начинается с заголовка IPv4: ESP напрямую или внутри UDP 4500.
