@@ -292,3 +292,31 @@ fn software_crypto_unbinds_aml_drivers_only_when_enabled() {
     }
     assert_eq!(fs::read_to_string(drivers.join("aml_sha_dma/unbind")).unwrap(), "x.aml_dma:aml_sha");
 }
+
+#[test]
+fn full_tunnel_keeps_server_direct_and_cleans_up() {
+    let s = station("full", OK_UP, OK_PPP);
+    let dir = s.dir.display().to_string();
+    // Система с правилами: пока нет нашего правила, внешний адрес идёт мимо main.
+    exe(&s.dir.join("bin/ip"), &format!(r#"echo "ip $*" >> {dir}/calls
+case "$*" in
+  "route get 203.0.113.10") echo "203.0.113.10 via 192.168.1.1 dev wlan0 src 192.168.1.5" ;;
+  "route get 1.1.1.1") if [ -f {dir}/rule ]; then echo "1.1.1.1 dev ppp0"; else echo "1.1.1.1 via 192.168.1.1 dev wlan0 table wlan0"; fi ;;
+  "rule add"*) touch {dir}/rule ;;
+  "rule del"*) rm -f {dir}/rule ;;
+esac"#));
+    let mut cfg = settings();
+    cfg.insert("full_tunnel".into(), "true".into());
+    cfg.insert("routes".into(), "".into());
+    let vpn = Vpn::new(s.env.clone(), cfg);
+    vpn.connect();
+    wait(&vpn, |p| matches!(p, Phase::Connected { .. }));
+    let log = calls(&s);
+    let host = log.find("ip route replace 203.0.113.10/32 via 192.168.1.1 dev wlan0").unwrap();
+    assert!(host < log.find("ip route add 0.0.0.0/1 dev ppp0").unwrap());
+    assert!(log.contains("ip route add 128.0.0.0/1 dev ppp0"));
+    assert!(log.contains("ip rule add from all lookup main pref 9000"));
+    vpn.stop(Duration::from_secs(2));
+    assert!(calls(&s).contains("ip route del 203.0.113.10/32 via 192.168.1.1 dev wlan0"));
+    assert!(!s.dir.join("rule").exists());
+}

@@ -92,6 +92,7 @@ pub struct Config {
     password: String,
     psk: String,
     routes: Vec<Net>,
+    full_tunnel: bool,
     pub autoconnect: bool,
     software_crypto: bool,
     mtu: u16,
@@ -113,15 +114,22 @@ impl Config {
                 return Err(format!("Проверьте {name}: пусто, слишком длинно или есть перевод строки."));
             }
         }
+        let full_tunnel = get("full_tunnel") == "true";
         let mut routes = Vec::new();
-        for item in get("routes").split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|p| !p.is_empty()) {
+        // При полном туннеле список подсетей не используется.
+        let listed = if full_tunnel { "" } else { get("routes") };
+        for item in listed.split(|c: char| c.is_whitespace() || c == ',' || c == ';').filter(|p| !p.is_empty()) {
             let net = Net::parse(item).ok_or_else(|| format!("Неверная подсеть: {}", item.chars().take(40).collect::<String>()))?;
             if net.len < 8 {
-                return Err("Подсети шире /8 не поддерживаются: весь трафик через VPN не направляется.".into());
+                return Err("Подсети шире /8 не принимаются: для этого включите «Весь трафик через VPN».".into());
             }
             if !routes.contains(&net) {
                 routes.push(net);
             }
+        }
+        if full_tunnel {
+            // Две половины вместо маршрута по умолчанию: прежний остаётся на месте, LAN точнее их.
+            routes = vec![Net { addr: 0, len: 1 }, Net { addr: 1 << 31, len: 1 }];
         }
         if routes.is_empty() || routes.len() > 64 {
             return Err("Укажите от 1 до 64 подсетей через VPN.".into());
@@ -141,6 +149,7 @@ impl Config {
             password: get("password").into(),
             psk: get("psk").into(),
             routes,
+            full_tunnel,
             autoconnect: get("autoconnect") == "true",
             software_crypto: get("software_crypto") == "true",
             mtu: get("mtu").parse::<f64>().map_or(1280, |v| v.clamp(576.0, 1400.0) as u16),
@@ -343,6 +352,80 @@ struct Tunnel {
     l2tp: Daemon,
     ipsec: Daemon,
     iface: String,
+    _routing: Undo,
+}
+
+/// То, что само не исчезнет вместе с интерфейсом PPP: команды `ip` для отката.
+struct Undo {
+    env: Env,
+    commands: Vec<Vec<String>>,
+}
+impl Drop for Undo {
+    fn drop(&mut self) {
+        for c in self.commands.iter().rev() {
+            let args: Vec<&str> = c.iter().map(String::as_str).collect();
+            let _ = run(&self.env, None, "ip", &args, self.env.step * 3);
+        }
+    }
+}
+
+/// Приоритет нашего правила: раньше правил netd (от 10000).
+const RULE: [&str; 6] = ["from", "all", "lookup", "main", "pref", "9000"];
+
+/// Слово после `key` в ответе `ip route get`.
+fn word<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let mut words = text.split_whitespace();
+    words.find(|w| *w == key)?;
+    words.next()
+}
+
+/// Прямой путь к серверу: при полном туннеле IPsec не должен уходить в сам туннель.
+fn keep_server_direct(job: &Job, server: Ipv4Addr, undo: &mut Undo) -> Result<(), String> {
+    let env = job.env();
+    let limit = env.step * 3;
+    let ip = server.to_string();
+    let (ok, path) = run(env, Some(job), "ip", &["route", "get", &ip], limit)?;
+    let dev = word(&path, "dev").filter(|d| ok && !d.starts_with("ppp"));
+    let dev = dev.ok_or("Не удалось определить путь до сервера VPN.")?;
+    let target = format!("{ip}/32");
+    let mut route = vec![target.as_str()];
+    if let Some(gateway) = word(&path, "via") {
+        route.extend(["via", gateway]);
+    }
+    route.extend(["dev", dev]);
+    let command = |action: &str| -> Vec<String> {
+        ["route", action].iter().chain(&route).map(|s| s.to_string()).collect()
+    };
+    let add = command("replace");
+    let add: Vec<&str> = add.iter().map(String::as_str).collect();
+    if !run(env, Some(job), "ip", &add, limit)?.0 {
+        return Err("Не удалось закрепить маршрут до сервера VPN.".into());
+    }
+    undo.commands.push(command("del"));
+    Ok(())
+}
+
+/// Правила маршрутизации системы могут обходить таблицу main: проверяем и при нужде ставим её выше.
+fn ensure_used(job: &Job, probe: &str, iface: &str, undo: &mut Undo) -> Result<(), String> {
+    let env = job.env();
+    let limit = env.step * 3;
+    let through = || -> Result<Option<bool>, String> {
+        let (ok, path) = run(env, Some(job), "ip", &["route", "get", probe], limit)?;
+        Ok(word(&path, "dev").filter(|_| ok).map(|d| d == iface))
+    };
+    if through()? != Some(false) {
+        return Ok(());
+    }
+    // Правило могло остаться от прошлого запуска.
+    let rule = |action| -> Vec<&str> { ["rule", action].into_iter().chain(RULE).collect() };
+    let _ = run(env, Some(job), "ip", &rule("del"), limit)?;
+    if run(env, Some(job), "ip", &rule("add"), limit)?.0 {
+        undo.commands.push(rule("del").into_iter().map(String::from).collect());
+    }
+    if through()? == Some(false) {
+        return Err("Маршруты добавлены, но система направляет трафик мимо VPN.".into());
+    }
+    Ok(())
 }
 
 struct Secrets(PathBuf);
@@ -475,11 +558,11 @@ fn establish(job: &Job, cfg: &Config) -> Result<(Tunnel, String), String> {
     let ip = resolve(&cfg.server)?;
     job.alive()?;
     let server = Net { addr: ip.into(), len: 32 };
-    if cfg.routes.iter().any(|r| r.overlaps(&server)) {
+    if !cfg.full_tunnel && cfg.routes.iter().any(|r| r.overlaps(&server)) {
         return Err("Подсети через VPN не должны включать адрес самого сервера.".into());
     }
     let local = local_nets(env);
-    if let Some(r) = cfg.routes.iter().find(|r| local.iter().any(|l| l.overlaps(r))) {
+    if let Some(r) = cfg.routes.iter().find(|r| !cfg.full_tunnel && local.iter().any(|l| l.overlaps(r))) {
         return Err(format!("Подсеть {} пересекается с локальной сетью Станции.", r.text()));
     }
     // До запуска charon: пока нет наших SA, драйверы никем из VPN не заняты.
@@ -547,12 +630,19 @@ fn establish(job: &Job, cfg: &Config) -> Result<(Tunnel, String), String> {
             let (iface, local_ip) = (iface.to_string(), local_ip.to_string());
             // Маршрут до адреса сервера внутри туннеля ядро уже добавило само.
             let peer = Net::parse(peer_ip);
+            let mut routing = Undo { env: env.clone(), commands: Vec::new() };
+            if cfg.full_tunnel {
+                keep_server_direct(job, ip, &mut routing)?;
+            }
             for r in cfg.routes.iter().filter(|r| Some(**r) != peer) {
                 if !run(env, Some(job), "ip", &["route", "add", &r.text(), "dev", &iface], secs(3))?.0 {
                     return Err(format!("Не удалось добавить маршрут {}.", r.text()));
                 }
             }
-            return Ok((Tunnel { l2tp, ipsec, iface }, local_ip));
+            // Адрес для проверки: внешний при полном туннеле, иначе первая подсеть.
+            let probe = if cfg.full_tunnel { Ipv4Addr::new(1, 1, 1, 1) } else { Ipv4Addr::from(cfg.routes[0].addr) };
+            ensure_used(job, &probe.to_string(), &iface, &mut routing)?;
+            return Ok((Tunnel { l2tp, ipsec, iface, _routing: routing }, local_ip));
         }
         if !l2tp.running() {
             break;

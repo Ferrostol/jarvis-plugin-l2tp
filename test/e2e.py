@@ -145,6 +145,25 @@ def main():
     vpn.action("disconnect")
     time.sleep(3)
 
+    print("весь трафик через VPN, правила системы обходят main")
+    sh("ip -n srv addr add 1.1.1.1/32 dev lo")
+    sh("ip route add default via 10.55.0.1 dev veth0 table 100")
+    sh("ip rule add pref 10000 to 1.1.1.1 lookup 100")
+    before = sh("ip route"), sh("ip rule")
+    vpn.call("configure", {**good, "full_tunnel": "true", "routes": ""})
+    status = vpn.connect()
+    routes, rules = sh("ip route"), sh("ip rule")
+    probe = sh("ip route get 1.1.1.1", check=False)
+    reached = subprocess.run(["ping", "-c", "3", "-W", "3", "1.1.1.1"], capture_output=True).returncode
+    vpn.action("disconnect")  # сразу: пока туннель жив, у runner нет интернета
+    time.sleep(3)
+    assert "VPN подключён" in status, status
+    assert "0.0.0.0/1 dev ppp" in routes and "128.0.0.0/1 dev ppp" in routes, routes
+    assert "10.55.0.1 dev veth0" in routes and "9000:" in rules, routes + rules
+    assert "dev ppp" in probe and reached == 0, probe
+    assert (sh("ip route"), sh("ip rule")) == before, sh("ip route") + sh("ip rule")
+    sh("ip rule del pref 10000 && ip route flush table 100")
+
     print("выключение плагина при живом туннеле")
     assert "VPN подключён" in vpn.connect()
     vpn.p.stdin.write(struct.pack("<I", 21) + b'{"method":"shutdown"}')
