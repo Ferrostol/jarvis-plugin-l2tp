@@ -1,6 +1,6 @@
 [package]
 name = "plugin"
-version = "0.1.5"
+version = "0.1.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -8,10 +8,26 @@ publish = false
 [dependencies]
 jarvis-plugin-sdk = { git = "https://github.com/newfpv/YaJarvis", rev = "959714b9197883666dda356b9ff87492fabb8e3e", features = ["process"] }
 tokio = { version = "1", default-features = false, features = ["rt", "macros"] }
+# Примитивы RustCrypto: считаются в самом плагине, мимо криптодрайверов ядра.
+aes = "0.8"
+cbc = "0.1"
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+md-5 = "0.10"
+md4 = "0.10"
+des = "0.8"
+num-bigint = "0.4"
+getrandom = "0.2"
+libc = "0.2"
 
 [profile.release]
-opt-level = "z"
+opt-level = 3
 lto = true
 codegen-units = 1
 strip = true
 panic = "unwind"
+
+# Без оптимизации библиотек отладочная сборка считает DH секундами.
+[profile.dev.package."*"]
+opt-level = 3

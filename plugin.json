@@ -1,8 +1,8 @@
 {
-  "id": "l2tp-ipsec",
-  "name": "VPN L2TP/IPsec",
-  "version": "0.1.5",
-  "description": "Туннель L2TP/IPsec (IKEv1, PSK) для всего IPv4-трафика. Сервер должен выпускать клиентов в интернет. Нужен root.",
+  "id": "l2tp-native",
+  "name": "VPN L2TP/IPsec (Rust)",
+  "version": "0.1.0",
+  "description": "Экспериментальный клиент L2TP/IPsec целиком на Rust: весь IPv4-трафик через VPN. Нужны root и TUN.",
   "author": "YaJarvis user",
   "kind": "rust",
   "main": "plugin",
@@ -10,26 +10,69 @@
   "category": "system",
   "icon": "shield",
   "min_core": "0.11.0",
-  "provides": ["commands", "tools"],
-  "permissions": ["commands", "tools"],
+  "provides": [
+    "commands",
+    "tools"
+  ],
+  "permissions": [
+    "commands",
+    "tools"
+  ],
   "settings": [
-    { "key": "server", "label": "Сервер (домен или IPv4)", "type": "text", "required": true },
-    { "key": "username", "label": "Логин", "type": "text", "required": true },
-    { "key": "password", "label": "Пароль", "type": "password", "required": true },
-    { "key": "psk", "label": "Общий ключ IPsec (PSK)", "type": "password", "required": true },
-    { "key": "autoconnect", "label": "Подключаться при запуске и после обрыва", "type": "bool", "default": false },
-    { "key": "software_crypto", "label": "Обход аппаратного шифрования (Мини 1)", "type": "bool", "default": false,
-      "hint": "Отключает драйверы AES и SHA Amlogic до перезагрузки колонки. Нужно, если IPsec подключается, а ответов нет. Есть риск зависания." },
-    { "key": "mtu", "label": "MTU", "type": "number", "default": 1280, "section": "Дополнительно" },
-    { "key": "ike", "label": "IKE (фаза 1)", "type": "text", "section": "Дополнительно",
-      "default": "aes256-sha256-modp2048,aes128-sha256-modp2048,aes256-sha1-modp2048,aes128-sha1-modp2048,aes256-sha1-modp1024,aes128-sha1-modp1024,3des-sha1-modp1024!" },
-    { "key": "esp", "label": "ESP (фаза 2)", "type": "text", "section": "Дополнительно",
-      "default": "aes256-sha256,aes128-sha256,aes256-sha1,aes128-sha1,3des-sha1!" }
+    {
+      "key": "server",
+      "label": "Сервер (домен или IPv4)",
+      "type": "text",
+      "required": true
+    },
+    {
+      "key": "username",
+      "label": "Логин",
+      "type": "text",
+      "required": true
+    },
+    {
+      "key": "password",
+      "label": "Пароль",
+      "type": "password",
+      "required": true
+    },
+    {
+      "key": "psk",
+      "label": "Общий ключ IPsec (PSK)",
+      "type": "password",
+      "required": true
+    },
+    {
+      "key": "autoconnect",
+      "label": "Подключаться при запуске и после обрыва",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "mtu",
+      "label": "MTU",
+      "type": "number",
+      "default": 1280,
+      "section": "Дополнительно"
+    }
   ],
   "actions": [
-    { "id": "check", "label": "Диагностика" },
-    { "id": "connect", "label": "Подключить" },
-    { "id": "disconnect", "label": "Отключить" },
-    { "id": "status", "label": "Состояние" }
+    {
+      "id": "check",
+      "label": "Диагностика"
+    },
+    {
+      "id": "connect",
+      "label": "Подключить"
+    },
+    {
+      "id": "disconnect",
+      "label": "Отключить"
+    },
+    {
+      "id": "status",
+      "label": "Состояние"
+    }
   ]
 }

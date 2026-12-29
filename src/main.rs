@@ -1,4 +1,12 @@
 //! Тонкий адаптер между ядром YaJarvis (api 1) и модулем `vpn`.
+mod crypto;
+mod esp;
+mod ike;
+mod l2tp;
+mod ppp;
+mod route;
+mod tun;
+mod tunnel;
 mod vpn;
 use jarvis_plugin_sdk::{Map, Plugin, Response, Value, json, process};
 use std::{collections::BTreeMap, time::Duration};
@@ -23,8 +31,8 @@ impl Plugin for L2tp {
     fn tools(&self) -> Vec<Value> {
         vec![json!({
             "type": "function",
-            "name": "l2tp_vpn",
-            "description": "VPN по L2TP/IPsec: подключить, отключить или узнать состояние. Только по просьбе пользователя.",
+            "name": "l2tp_native_vpn",
+            "description": "Новый VPN по L2TP/IPsec (встроенная реализация): подключить, отключить или узнать состояние. Только по просьбе пользователя.",
             "parameters": {
                 "type": "object",
                 "properties": {"action": {"type": "string", "enum": ["connect", "disconnect", "status"]}},
@@ -45,7 +53,7 @@ impl Plugin for L2tp {
         let reply = match method {
             "command" => Ok(params.as_str().and_then(|t| self.0.voice(t)).map_or(Value::Null, Value::String)),
             "panel.action" => self.0.action(params["action"].as_str().unwrap_or("")).map(|m| json!({"message": m})),
-            "tool" if params["name"] == "l2tp_vpn" => match params["arguments"]["action"].as_str() {
+            "tool" if params["name"] == "l2tp_native_vpn" => match params["arguments"]["action"].as_str() {
                 Some(a @ ("connect" | "disconnect" | "status")) => self.0.action(a).map(Value::String),
                 _ => Err("action: connect, disconnect или status".into()),
             },

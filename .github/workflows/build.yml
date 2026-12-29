@@ -1,76 +1,30 @@
-# Тесты и архивы-артефакты. Из main после всех проверок публикуется релиз v<версия plugin.json>.
-name: Build
+# Экспериментальная ветка: тесты и артефакт. Релизы выходят только из main.
+name: Build native
 on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 jobs:
-  native:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { arch: arm64, platform: linux/arm64 }
-          - { arch: armv7, platform: linux/arm/v7 }
-          - { arch: amd64, platform: linux/amd64 }   # только для сквозного теста
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/cache@v4
-        id: cache
-        with:
-          path: native/out
-          key: native-${{ matrix.arch }}-${{ hashFiles('native/build.sh') }}
-      - uses: docker/setup-qemu-action@v3
-        if: steps.cache.outputs.cache-hit != 'true'
-      - if: steps.cache.outputs.cache-hit != 'true'
-        run: docker run --rm --platform ${{ matrix.platform }} -v "$PWD:/w" -w /w alpine:3.22 sh native/build.sh native/out/${{ matrix.arch }}
-      - uses: actions/upload-artifact@v4
-        with:
-          name: native-${{ matrix.arch }}
-          path: native/out/${{ matrix.arch }}
   build:
-    needs: native
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with: { name: native-arm64, path: native/out/arm64 }
-      - uses: actions/download-artifact@v4
-        with: { name: native-armv7, path: native/out/armv7 }
       - run: rustup update stable && rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf
       - run: cargo test
       - run: sh build.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: plugin
+          name: plugin-native
           path: dist/*
   e2e:
-    needs: native
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with: { name: native-amd64, path: native/out/amd64 }
-      - run: cargo build
+      - run: rustup update stable && cargo build
       - name: Сервер L2TP/IPsec
         run: |
           sudo apt-get update -q
           sudo apt-get install -yq strongswan-starter libstrongswan-standard-plugins xl2tpd ppp tcpdump
           sudo apt-get install -yq "linux-modules-extra-$(uname -r)" || true
           sudo systemctl stop strongswan-starter xl2tpd || true
-          sudo modprobe -a ppp_generic ppp_async || true
-      - run: chmod +x native/out/amd64/{charon,swanctl,xl2tpd,pppd} && sudo python3 -I test/e2e.py target/debug/plugin native/out/amd64
-  release:
-    needs: [build, e2e]
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    concurrency: release
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with: { name: plugin, path: dist }
-      - env:
-          GH_TOKEN: ${{ github.token }}
-        run: sh release.sh
+          sudo modprobe -a ppp_generic ppp_async tun || true
+      - run: sudo python3 -I test/e2e.py target/debug/plugin
