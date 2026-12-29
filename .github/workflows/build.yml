@@ -1,4 +1,4 @@
-# Тесты и архивы-артефакты. Релиз не публикуется.
+# Тесты и архивы-артефакты. Из main после всех проверок публикуется релиз v<версия plugin.json>.
 name: Build
 on: [push, pull_request, workflow_dispatch]
 permissions:
@@ -60,3 +60,17 @@ jobs:
           sudo systemctl stop strongswan-starter xl2tpd || true
           sudo modprobe -a ppp_generic ppp_async || true
       - run: chmod +x native/out/amd64/{charon,swanctl,xl2tpd,pppd} && sudo python3 -I test/e2e.py target/debug/plugin native/out/amd64
+  release:
+    needs: [build, e2e]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: release
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: plugin, path: dist }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh release.sh
