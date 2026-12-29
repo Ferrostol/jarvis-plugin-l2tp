@@ -135,7 +135,7 @@ def main():
         time.sleep(1)
         capture.terminate()
         capture.wait()
-        wire = sh(f"tcpdump -n -r {WORK}/out.pcap")
+        wire = sh(f"tcpdump -n -r {WORK}/out.pcap ip")  # IPv6 самого veth не в счёт
         clean(vpn, before)
         assert "0.0.0.0/1 dev l2tpn" in routes and "dev l2tpn" in probe, routes + probe
         assert "ESP" in wire, wire
