@@ -82,11 +82,10 @@ fn foreign_commands_pass_and_bad_input_is_rejected() {
     let env = Env { path: String::new(), data: std::env::temp_dir(), root: "/nonexistent".into(), step: Duration::from_millis(50) };
     assert!(diagnose(&env).contains("TUN"));
     let vpn = Vpn::new(env, BTreeMap::new());
-    // Фразы старого плагина не перехватываем.
-    for text in ["включи свет", "подключи впн", "отключи впн", "статус впн"] {
+    for text in ["включи свет", "впн", "подключи вайфай"] {
         assert_eq!(vpn.voice(text), None);
     }
-    assert!(vpn.voice("подключи новый впн").unwrap().contains("Укажите сервер"));
+    assert!(vpn.voice("подключи впн").unwrap().contains("Укажите сервер"));
     assert_eq!(vpn.disconnect(), "VPN уже отключён.");
     for (key, value) in [("server", "a b"), ("password", "x\ny"), ("psk", "")] {
         let mut cfg = settings();

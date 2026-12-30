@@ -1,5 +1,5 @@
-# Экспериментальная ветка: тесты и артефакт. Релизы выходят только из main.
-name: Build native
+# Тесты и архивы-артефакты. Из main после всех проверок публикуется релиз v<версия plugin.json>.
+name: Build
 on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
@@ -13,7 +13,7 @@ jobs:
       - run: sh build.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: plugin-native
+          name: plugin
           path: dist/*
   e2e:
     runs-on: ubuntu-24.04
@@ -28,3 +28,17 @@ jobs:
           sudo systemctl stop strongswan-starter xl2tpd || true
           sudo modprobe -a ppp_generic ppp_async tun || true
       - run: sudo python3 -I test/e2e.py target/debug/plugin
+  release:
+    needs: [build, e2e]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: release
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: plugin, path: dist }
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: sh release.sh

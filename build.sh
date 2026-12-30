@@ -1,5 +1,5 @@
 #!/bin/sh
-# Собирает dist/l2tp-native-arm64.zip и dist/l2tp-native-armv7.zip.
+# Собирает dist/jarvis-plugin-arm64.zip и dist/jarvis-plugin-armv7.zip.
 set -eu
 cd "$(dirname "$0")"
 mkdir -p dist
@@ -9,7 +9,7 @@ for arch in arm64 armv7; do
         armv7) target=armv7-unknown-linux-musleabihf ;;
     esac
     cargo build --release --target "$target"
-    python3 -I - "$arch" "target/$target/release/plugin" "dist/l2tp-native-$arch.zip" <<'PY'
+    python3 -I - "$arch" "target/$target/release/plugin" "dist/jarvis-plugin-$arch.zip" <<'PY'
 import json, pathlib, sys, zipfile
 arch, binary, path = sys.argv[1:]
 manifest = json.load(open("plugin.json", encoding="utf-8"))
